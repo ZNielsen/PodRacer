@@ -1003,16 +1003,28 @@ async fn update_racer_at_path(path: &str, preferred_mode: &RssFile, client: &req
 //  NAME:   get_all_podcast_dirs
 //
 //  NOTES:
-//      Gets all the dirs in base_dir. Each of these dirs has info for one
-//      feed.
+//      Gets all the dirs in base_dir that have a racer file. Each of these
+//      dirs has info for one feed. Everything else in base_dir is skipped.
 //      This function must not panic, as it's used in the update thread.
 //  ARGS:   None
-//  RETURN: All the items in the podracer dir
+//  RETURN: All the podcast dirs in the podracer dir
 //
-pub fn get_all_podcast_dirs(base_dir: &str) -> Result<std::fs::ReadDir, String> {
+pub fn get_all_podcast_dirs(base_dir: &str) -> Result<impl Iterator<Item = std::io::Result<std::fs::DirEntry>>, String> {
     let dir = String::from(base_dir);
     match Path::read_dir(Path::new(&dir)) {
-        Ok(val) => Ok(val),
+        Ok(val) => Ok(val.filter(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                match std::fs::metadata(path.join(RACER_FILE)) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        println!("Skipping {}, can't find its {}: {}", path.display(), RACER_FILE, e);
+                        false
+                    },
+                }
+            },
+            Err(_) => true,
+        })),
         Err(e) => return Err(format!("Cannot access dir: {:?}.\nError: {}", dir, e)),
     }
 }
@@ -1420,5 +1432,49 @@ impl fmt::Display for RacerType {
             RacerType::Days(days) => format!("Days({})", days),
         };
         write!(f, "{}", to_write)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Writes the racer file for a podcast with one episode
+    fn make_feed(podracer_dir: &str) -> FeedRacer {
+        let mut item = rss::Item::default();
+        item.set_pub_date("Wed, 01 Jan 2020 00:00:00 +0000".to_owned());
+        let mut rss = rss::Channel::default();
+        rss.set_title("Some Podcast");
+        rss.set_items(vec![item]);
+
+        let racer = FeedRacer::new(&rss, &RacerCreationParams {
+            static_file_dir: String::new(),
+            podracer_dir: podracer_dir.to_owned(),
+            host: "http://localhost".to_owned(),
+            url: "http://localhost/feed.rss".to_owned(),
+            start_ep: 1,
+            port: 41968,
+            rate: RacerType::Ratio(1.0),
+        });
+        std::fs::create_dir_all(&racer.racer_path).unwrap();
+        racer.write_to_file().unwrap();
+        racer
+    }
+
+    #[test]
+    fn skips_entries_without_racer_file() {
+        let dir = std::env::temp_dir().join(format!("podracer-{}", uuid::Uuid::new_v4()));
+        let podracer_dir = dir.to_str().unwrap();
+        let racer = make_feed(podracer_dir);
+        File::create(dir.join(".DS_Store")).unwrap();
+        std::fs::create_dir(dir.join("lost+found")).unwrap();
+
+        let racers = get_all_racers(podracer_dir).unwrap();
+        assert_eq!(racers.len(), 1);
+        assert_eq!(racers[0].get_uuid(), racer.get_uuid());
+        assert!(get_by_url(podracer_dir, racer.get_subscribe_url()).is_some());
+        assert!(get_by_url(podracer_dir, "http://localhost/other.rss").is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
