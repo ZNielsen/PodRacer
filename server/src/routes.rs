@@ -504,15 +504,14 @@ pub fn list_feeds_handler(config: &State<RocketConfig>) -> Result<String, String
 pub async fn serve_rss_handler(config: &State<RocketConfig>, podcast: String) -> Result<NamedFile, std::io::Error> {
     println!("Serving at {}", chrono::Utc::now().to_rfc3339());
     // Serve the rss file
-    let path: PathBuf = [
-        &config.podracer_dir,
-        &podcast,
-        racer::RACER_RSS_FILE,
-    ]
-    .iter()
-    .collect();
+    let feed_dir: PathBuf = [&config.podracer_dir, &podcast].iter().collect();
+    let path = feed_dir.join(racer::RACER_RSS_FILE);
     println!("Getting podcast from path: {:?}", path);
-    NamedFile::open(&path).await
+    let file = NamedFile::open(&path).await?;
+    if let Err(e) = racer::record_feed_request(&feed_dir) {
+        println!("Error recording last_requested for {:?}: {}", feed_dir, e);
+    }
+    Ok(file)
 }
 
 //
@@ -659,4 +658,56 @@ fn make_fun_fact_string_cli(fff: &FeedFunFacts) -> String {
     )
     .as_str();
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocket::http::Status;
+    use rocket::local::asynchronous::Client;
+
+    #[rocket::async_test]
+    async fn serve_rss_records_last_requested_and_prevents_cleanup() {
+        let base_dir = std::env::temp_dir().join(format!("podracer-server-{}", Uuid::new_v4()));
+        let feed_name = "test-podcast_1234";
+        let feed_dir = base_dir.join(feed_name);
+        std::fs::create_dir_all(&feed_dir).unwrap();
+        std::fs::write(feed_dir.join(racer::RACER_FILE), "{}").unwrap();
+        std::fs::write(feed_dir.join(racer::RACER_RSS_FILE), "<rss></rss>").unwrap();
+
+        let old_timestamp = chrono::Utc::now() - chrono::Duration::days(racer::DEAD_FEED_AGE_DAYS + 30);
+        racer::record_feed_request_at(&feed_dir, old_timestamp).unwrap();
+
+        let rocket = rocket::build()
+            .manage(RocketConfig {
+                static_file_dir: String::new(),
+                podracer_dir: base_dir.to_str().unwrap().to_owned(),
+                host: "http://localhost".to_owned(),
+                port: 41968,
+            })
+            .mount("/", routes![serve_rss_handler]);
+        let client = Client::tracked(rocket).await.unwrap();
+
+        let before_req = chrono::Utc::now();
+        let response = client.get(format!("/podcasts/{}/racer.rss", feed_name)).dispatch().await;
+        assert_eq!(response.status(), Status::Ok);
+        assert_eq!(response.into_string().await.unwrap(), "<rss></rss>");
+
+        let recorded = racer::get_last_requested(&feed_dir).unwrap().unwrap();
+        assert!(recorded >= before_req - chrono::Duration::seconds(1));
+
+        let deleted = racer::delete_dead_feeds(
+            base_dir.to_str().unwrap(),
+            chrono::Duration::days(racer::DEAD_FEED_AGE_DAYS),
+        )
+        .unwrap();
+        assert!(deleted.is_empty());
+        assert!(feed_dir.exists());
+
+        let missing = client.get("/podcasts/missing-feed/racer.rss").dispatch().await;
+        assert_eq!(missing.status(), Status::InternalServerError);
+        assert!(!base_dir.join("missing-feed").exists());
+
+        std::fs::remove_dir_all(&base_dir).unwrap();
+    }
 }

@@ -33,6 +33,8 @@ pub const SCHEMA_VERSION: &'static str = "1.1";
 pub const ORIGINAL_RSS_FILE: &'static str = "original.rss";
 pub const RACER_RSS_FILE: &'static str = "racer.rss";
 pub const RACER_FILE: &'static str = "racer.file";
+pub const LAST_REQUESTED_FILE: &'static str = "last_requested";
+pub const DEAD_FEED_AGE_DAYS: i64 = 365;
 pub const INDENT_AMOUNT: usize = 2; // For pretty printing rss files
 pub const SPACE_CHAR: u8 = 32; // ASCII ' '
 
@@ -1030,6 +1032,135 @@ pub fn get_all_podcast_dirs(base_dir: &str) -> Result<impl Iterator<Item = std::
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+//  NAME:   record_feed_request
+//
+//  NOTES:
+//      Records the timestamp when a feed was last requested (or initialized).
+//      Uses an atomic write in the feed directory to avoid concurrent write races.
+//  ARGS:   feed_dir - path to the feed's directory
+//  RETURN: io::Result<()>
+//
+pub fn record_feed_request(feed_dir: &Path) -> std::io::Result<()> {
+    record_feed_request_at(feed_dir, chrono::Utc::now())
+}
+
+pub fn record_feed_request_at(feed_dir: &Path, timestamp: DateTime<chrono::Utc>) -> std::io::Result<()> {
+    if !feed_dir.join(RACER_FILE).is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} is not a valid racer directory", feed_dir.display()),
+        ));
+    }
+
+    let target_path = feed_dir.join(LAST_REQUESTED_FILE);
+    let tmp_path = feed_dir.join(format!(".{}.{}.tmp", LAST_REQUESTED_FILE, uuid::Uuid::new_v4()));
+    {
+        let mut tmp_file = File::create(&tmp_path)?;
+        tmp_file.write_all(timestamp.to_rfc3339().as_bytes())?;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+//  NAME:   get_last_requested
+//
+//  NOTES:
+//      Reads the last requested timestamp for a feed directory, if recorded.
+//  ARGS:   feed_dir - path to the feed's directory
+//  RETURN: Ok(None) if no timestamp file exists yet; Ok(Some(dt)) if valid; Err on I/O or parse failure.
+//
+pub fn get_last_requested(feed_dir: &Path) -> std::io::Result<Option<DateTime<chrono::Utc>>> {
+    let path = feed_dir.join(LAST_REQUESTED_FILE);
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(val) => val,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let parsed = DateTime::parse_from_rfc3339(contents.trim())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(parsed.with_timezone(&chrono::Utc)))
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+//  NAME:   delete_dead_feeds
+//
+//  NOTES:
+//      Deletes any feed directories that have not been requested within `max_age`.
+//      Legacy feeds missing a `last_requested` file are initialized to `now` instead of being deleted.
+//  ARGS:
+//      base_dir - base podracer directory
+//      max_age - maximum duration since last request before a feed is considered dead
+//  RETURN: List of deleted feed directory paths, or an error string if `base_dir` cannot be read.
+//
+pub fn delete_dead_feeds(base_dir: &str, max_age: Duration) -> Result<Vec<PathBuf>, String> {
+    delete_dead_feeds_at(base_dir, max_age, chrono::Utc::now())
+}
+
+pub fn delete_dead_feeds_at(
+    base_dir: &str,
+    max_age: Duration,
+    now: DateTime<chrono::Utc>,
+) -> Result<Vec<PathBuf>, String> {
+    let podcast_dirs = get_all_podcast_dirs(base_dir)?;
+    let mut deleted = Vec::new();
+
+    for entry_res in podcast_dirs {
+        let entry = match entry_res {
+            Ok(val) => val,
+            Err(e) => {
+                println!("Error iterating over path in delete_dead_feeds: {}", e);
+                continue;
+            }
+        };
+        let feed_dir = entry.path();
+        match get_last_requested(&feed_dir) {
+            Ok(Some(last_requested)) => {
+                if now.signed_duration_since(last_requested) > max_age {
+                    match std::fs::remove_dir_all(&feed_dir) {
+                        Ok(_) => {
+                            println!(
+                                "Deleted dead feed {} (last requested {})",
+                                feed_dir.display(),
+                                last_requested.to_rfc3339()
+                            );
+                            deleted.push(feed_dir);
+                        }
+                        Err(e) => {
+                            println!("Error deleting dead feed {}: {}", feed_dir.display(), e);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                // Legacy feed without a last_requested file: start tracking from now.
+                if let Err(e) = record_feed_request_at(&feed_dir, now) {
+                    println!(
+                        "Error initializing {} for {}: {}",
+                        LAST_REQUESTED_FILE,
+                        feed_dir.display(),
+                        e
+                    );
+                }
+            }
+            Err(e) => {
+                println!(
+                    "Error reading {} for {}: {}",
+                    LAST_REQUESTED_FILE,
+                    feed_dir.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    Ok(deleted)
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 //  NAME:   update_all
 //
 //  NOTES:
@@ -1042,6 +1173,9 @@ pub async fn update_all<'a>(base_dir: &str, client: &'a reqwest::Client) -> Resu
     let start = std::time::SystemTime::now();
     let mut counter = 0;
     let mut num_with_new_eps = 0;
+    if let Err(e) = delete_dead_feeds(base_dir, Duration::days(DEAD_FEED_AGE_DAYS)) {
+        return Err(format!("Error in update_all: {}", e));
+    }
     let podcast_dirs = match get_all_podcast_dirs(base_dir) {
         Ok(val) => val,
         Err(str) => return Err(format!("Error in update_all: {}", str)),
@@ -1141,6 +1275,9 @@ pub async fn create_feed(params: &mut RacerCreationParams, client: &reqwest::Cli
         Ok(_) => (),
         Err(e) => return Err(format!("failed with error: {}", e)),
     };
+    if let Err(e) = record_feed_request(&racer.racer_path) {
+        return Err(format!("failed to record initial request timestamp: {}", e));
+    }
 
     // Run update() on this directory. We just created it, so no need to refresh the rss file
     match update_racer_at_path(&racer_path, &RssFile::FromStorage, client).await {
@@ -1474,6 +1611,70 @@ mod tests {
         assert_eq!(racers[0].get_uuid(), racer.get_uuid());
         assert!(get_by_url(podracer_dir, racer.get_subscribe_url()).is_some());
         assert!(get_by_url(podracer_dir, "http://localhost/other.rss").is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deletes_only_feeds_past_dead_threshold() {
+        let dir = std::env::temp_dir().join(format!("podracer-{}", uuid::Uuid::new_v4()));
+        let podracer_dir = dir.to_str().unwrap();
+        let now = chrono::Utc::now();
+        let max_age = Duration::days(DEAD_FEED_AGE_DAYS);
+
+        let dead_racer = make_feed(podracer_dir);
+        record_feed_request_at(&dead_racer.racer_path, now - Duration::days(DEAD_FEED_AGE_DAYS + 1)).unwrap();
+
+        let boundary_racer = make_feed(podracer_dir);
+        record_feed_request_at(&boundary_racer.racer_path, now - Duration::days(DEAD_FEED_AGE_DAYS)).unwrap();
+
+        let active_racer = make_feed(podracer_dir);
+        record_feed_request_at(&active_racer.racer_path, now - Duration::days(30)).unwrap();
+
+        let legacy_racer = make_feed(podracer_dir);
+        // Non-feed directory must also be untouched
+        let unrelated_dir = dir.join("unrelated");
+        std::fs::create_dir(&unrelated_dir).unwrap();
+
+        let deleted = delete_dead_feeds_at(podracer_dir, max_age, now).unwrap();
+        assert_eq!(deleted, vec![dead_racer.racer_path.clone()]);
+        assert!(!dead_racer.racer_path.exists());
+        assert!(boundary_racer.racer_path.exists());
+        assert!(active_racer.racer_path.exists());
+        assert!(legacy_racer.racer_path.exists());
+        assert_eq!(get_last_requested(&legacy_racer.racer_path).unwrap(), Some(now));
+        assert!(unrelated_dir.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_last_requested_does_not_delete_feed() {
+        let dir = std::env::temp_dir().join(format!("podracer-{}", uuid::Uuid::new_v4()));
+        let podracer_dir = dir.to_str().unwrap();
+        let racer = make_feed(podracer_dir);
+        std::fs::write(racer.racer_path.join(LAST_REQUESTED_FILE), "not-a-timestamp").unwrap();
+
+        let deleted = delete_dead_feeds_at(podracer_dir, Duration::days(DEAD_FEED_AGE_DAYS), chrono::Utc::now()).unwrap();
+        assert!(deleted.is_empty());
+        assert!(racer.racer_path.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_all_cleans_up_dead_feeds_before_updating() {
+        let dir = std::env::temp_dir().join(format!("podracer-{}", uuid::Uuid::new_v4()));
+        let podracer_dir = dir.to_str().unwrap();
+        let dead_racer = make_feed(podracer_dir);
+        record_feed_request_at(
+            &dead_racer.racer_path,
+            chrono::Utc::now() - Duration::days(DEAD_FEED_AGE_DAYS + 10),
+        ).unwrap();
+
+        let metadata = futures::executor::block_on(update_all(podracer_dir, &reqwest::Client::new())).unwrap();
+        assert_eq!(metadata.num_updated, 0);
+        assert!(!dead_racer.racer_path.exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
